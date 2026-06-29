@@ -80,6 +80,8 @@ import platform.Foundation.removeObserver
 import platform.UIKit.UIColor
 import platform.UIKit.UIView
 import platform.darwin.NSObject
+import platform.darwin.dispatch_queue_create
+import platform.darwin.dispatch_sync
 import platform.foundation.NSKeyValueObservingProtocol
 
 @OptIn(ExperimentalForeignApi::class)
@@ -92,6 +94,18 @@ public class DefaultIOSCameraController internal constructor(
   private val recordController: IOSRecordController = IOSRecordController(this)
 
   private var _captureDeviceInput: AVCaptureDeviceInput? = null
+
+  // All capture-session configuration AND startRunning must run on one serial queue. iOS (26+,
+  // strictly) throws "startRunning may not be called between begin/commitConfiguration" when a
+  // configuration opened on one thread overlaps startRunning on another, and the reconfigure
+  // appliers run on Dispatchers.IO while start() runs on a separate queue. Funnelling every session
+  // mutation through this queue serializes them.
+  private val sessionQueue =
+    dispatch_queue_create("com.ujizin.camposer.session_config", null)
+
+  private inline fun onSessionQueue(crossinline block: () -> Unit) {
+    dispatch_sync(sessionQueue) { block() }
+  }
 
   override val captureDeviceInput: AVCaptureDeviceInput
     get() = _captureDeviceInput!!
@@ -182,9 +196,11 @@ public class DefaultIOSCameraController internal constructor(
   }
 
   override fun withSessionConfiguration(block: () -> Unit) {
-    captureSession.beginConfiguration()
-    block()
-    captureSession.commitConfiguration()
+    onSessionQueue {
+      captureSession.beginConfiguration()
+      block()
+      captureSession.commitConfiguration()
+    }
   }
 
   override fun start(
@@ -192,11 +208,14 @@ public class DefaultIOSCameraController internal constructor(
     device: AVCaptureDevice,
     onRunningChanged: (Boolean) -> Unit,
   ) {
-    captureSession.beginConfiguration()
-
-    setCaptureDevice(device)
-    captureSession.tryAddOutput(captureOutput)
-    captureSession.commitConfiguration()
+    onSessionQueue {
+      captureSession.beginConfiguration()
+      // applyCaptureDeviceInput does NOT open its own begin/commit, so it doesn't nest inside this
+      // block (setCaptureDevice wraps it for standalone calls).
+      applyCaptureDeviceInput(device)
+      captureSession.tryAddOutput(captureOutput)
+      captureSession.commitConfiguration()
+    }
 
     previewManager.start(captureSession)
 
@@ -223,7 +242,7 @@ public class DefaultIOSCameraController internal constructor(
     )
 
     orientationListener.start()
-    captureSession.startRunning()
+    onSessionQueue { captureSession.startRunning() }
     onRunningChanged(captureSession.isRunning())
   }
 
@@ -288,7 +307,19 @@ public class DefaultIOSCameraController internal constructor(
       return
     }
 
-    captureSession.beginConfiguration()
+    onSessionQueue {
+      captureSession.beginConfiguration()
+      applyCaptureDeviceInput(device)
+      captureSession.commitConfiguration()
+    }
+  }
+
+  // Swaps the device input on the session. Must be called inside an open begin/commitConfiguration
+  // block; callers own the configuration so this never nests one (see start()).
+  private fun applyCaptureDeviceInput(device: AVCaptureDevice) {
+    if (_captureDeviceInput?.device == device) {
+      return
+    }
 
     // Remove the previous one
     if (_captureDeviceInput != null) {
@@ -297,7 +328,6 @@ public class DefaultIOSCameraController internal constructor(
 
     _captureDeviceInput = device.toDeviceInput()
     captureSession.tryAddInput(captureDeviceInput)
-    captureSession.commitConfiguration()
   }
 
   override fun setAudioEnabled(isEnabled: Boolean) {
