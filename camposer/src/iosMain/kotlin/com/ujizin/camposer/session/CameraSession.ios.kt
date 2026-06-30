@@ -107,6 +107,10 @@ public actual class CameraSession internal constructor(
 
   internal actual fun onSessionStarted() {
     if (controller.isRunning.value) return
+    // Don't report running until the AVCaptureSession actually is. The commonMain update() block
+    // calls this synchronously while the session is still spinning up; flipping isRunning then
+    // makes capture/record fail their live-session guard. The KVO running edge re-invokes this.
+    if (!iosCameraController.captureSession.isRunning()) return
     controller.onSessionStarted()
   }
 
@@ -116,7 +120,13 @@ public actual class CameraSession internal constructor(
     iosCameraController.start(
       captureOutput = state.captureMode.value.createOutput(),
       device = iosCameraController.getCaptureDevice(state.camSelector.value),
-      onRunningChanged = { isStreaming = it },
+      onRunningChanged = { running ->
+        isStreaming = running
+        // AVCaptureSession.startRunning() returns before the session's `running` property flips;
+        // the KVO callback is the real "now running" signal. Gate controller.isRunning on it so
+        // capture/record (which check the live session) don't see isRunning=true prematurely.
+        if (running) onSessionStarted()
+      },
     )
   }
 
